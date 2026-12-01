@@ -85,6 +85,12 @@ const unsigned long interval = 900000;
 
 bool sdCardReady = false;
 unsigned long lastMqttRetryAttempt = 0; // Quản lý thời gian thử lại MQTT phi tuần tự
+bool isPumpOn = false;
+int lastSentSoilRaw = -1;
+unsigned long lastFastPublishMillis = 0;
+const unsigned long pumpActivePublishInterval = 5000; // Khi bơm đang chạy, gửi cập nhật mỗi 5 giây
+const unsigned long soilChangeDebounceMs = 3000;      // Gửi ngay sau 3 giây nếu độ ẩm đất thay đổi đáng kể
+const int soilChangeThreshold = 150;                  // Ngưỡng thay đổi ADC để kích hoạt gửi nhanh
 
 void connectWiFi() {
   Serial.print("Đang kết nối Wi-Fi lần đầu...");
@@ -275,9 +281,11 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
       String state = doc["state"];
       if (state == "ON") {
         digitalWrite(RELAY_PIN, HIGH); // Relay Active-HIGH (Bật bơm)
+        isPumpOn = true;
         Serial.println("[MQTT] -> Nhận lệnh BẬT BƠM từ Web");
       } else if (state == "OFF") {
         digitalWrite(RELAY_PIN, LOW); // Relay Active-HIGH (Tắt bơm)
+        isPumpOn = false;
         Serial.println("[MQTT] -> Nhận lệnh TẮT BƠM từ Web");
       }
     } else {
@@ -380,14 +388,24 @@ void loop() {
     // Cơ chế Hysteresis (ngưỡng trễ) chống nháy relay
     if (soilMoistureRaw > 2600) { // Ngưỡng bật bơm (đất khô)
       digitalWrite(RELAY_PIN, HIGH);  // Module rơ le của bạn là Active-HIGH (HIGH = Bật)
+      isPumpOn = true;
     } else if (soilMoistureRaw < 2400) { // Ngưỡng tắt bơm (đất đã ẩm)
       digitalWrite(RELAY_PIN, LOW); // LOW = Tắt rơ le
+      isPumpOn = false;
     }
   }
 
   unsigned long currentMillis = millis();
-  if (currentMillis - previousMillis >= interval) {
-    previousMillis = currentMillis; 
+  bool periodicDue = (currentMillis - previousMillis >= interval);
+  bool initialPublishDue = (mqttClient.connected() && lastSentSoilRaw < 0 && (currentMillis - lastFastPublishMillis >= 1000));
+  bool pumpActiveDue = (mqttClient.connected() && isPumpOn && (currentMillis - lastFastPublishMillis >= pumpActivePublishInterval));
+  bool soilChangedDue = (mqttClient.connected() && lastSentSoilRaw >= 0 &&
+                         abs(soilMoistureRaw - lastSentSoilRaw) >= soilChangeThreshold &&
+                         (currentMillis - lastFastPublishMillis >= soilChangeDebounceMs));
+
+  if (periodicDue || initialPublishDue || pumpActiveDue || soilChangedDue) {
+    previousMillis = currentMillis;
+    lastFastPublishMillis = currentMillis;
 
     Serial.println("\n--- CHU KỲ ĐO ĐẠC & GỬI DỮ LIỆU LÊN CLOUD MQTTS (15 PHÚT/LẦN) ---");
     uint32_t activeTimestamp = getAvailableTimestamp(); 
@@ -437,6 +455,7 @@ void loop() {
       
       Serial.printf("-> Có mạng: Đang publish gói tin Real-time. Timestamp: %u\n", activeTimestamp);
       if (mqttClient.publish(mqtt_topic, currentPayload.c_str())) {
+        lastSentSoilRaw = soilMoistureRaw;
         Serial.println("-> Publish lên HiveMQ thành công!");
       } else {
         Serial.println("-> Lỗi kết nối tầng ứng dụng MQTT! Chuyển hướng lưu SD dự phòng.");

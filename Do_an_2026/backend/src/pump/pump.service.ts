@@ -2,6 +2,12 @@ import { Injectable, Logger, OnModuleInit, BadRequestException } from '@nestjs/c
 import { PrismaService } from '../prisma/prisma.service';
 import * as mqtt from 'mqtt';
 
+export interface AutoSensorReading {
+  temp: number;
+  soilMoisture: number;
+  lux?: number;
+}
+
 @Injectable()
 export class PumpService implements OnModuleInit {
   private readonly logger = new Logger(PumpService.name);
@@ -55,7 +61,125 @@ export class PumpService implements OnModuleInit {
       data: { isAuto },
     });
     this.logger.log(`Pump mode changed. isAuto: ${isAuto}`);
+    if (isAuto) {
+      return this.evaluateAutoControl(undefined, true);
+    }
     return updated;
+  }
+
+  /**
+   * Evaluate latest (or provided) sensor data against active growth stage & weather forecast
+   * and trigger the pump accordingly when in Auto mode.
+   */
+  async evaluateAutoControl(reading?: AutoSensorReading, forcePublish = false) {
+    const state = await this.getPumpState();
+    if (!state.isAuto) return state;
+
+    const activeStage = await this.prisma.growthStage.findFirst({
+      where: { isActive: true },
+    });
+    if (!activeStage) {
+      this.logger.warn('Auto evaluation skipped: no active growth stage found.');
+      return state;
+    }
+
+    let currentReading = reading;
+    if (!currentReading) {
+      const latest = await this.prisma.sensorData.findFirst({
+        orderBy: { timestamp: 'desc' },
+      });
+      if (!latest) {
+        this.logger.warn('Auto evaluation skipped: no sensor data available yet.');
+        return state;
+      }
+      currentReading = {
+        temp: latest.airTemperature,
+        soilMoisture: latest.soilMoisture,
+        lux: latest.lightIntensity,
+      };
+    }
+
+    let shouldTurnOnPump = false;
+    let blockPumpDueToWeather = false;
+    let forceOffDueToHighMoisture = false;
+
+    const now = new Date();
+    const tomorrow = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+
+    try {
+      const forecast = await this.prisma.weatherData.findFirst({
+        where: {
+          isForecast: true,
+          date: {
+            gte: now,
+            lte: tomorrow,
+          },
+        },
+        orderBy: { createdAt: 'desc' },
+      });
+
+      if (forecast) {
+        if (forecast.rainVolume > 5 || (forecast.rainProbability > 70 && forecast.rainVolume > 2)) {
+          this.logger.warn(
+            `[SMART ADVICE] Dự báo có mưa (Xác suất: ${forecast.rainProbability}%, Lượng mưa: ${forecast.rainVolume}mm). Hệ thống tự động chặn bơm tưới để tránh ngập úng gốc cây.`,
+          );
+          blockPumpDueToWeather = true;
+        }
+        if (forecast.avgTemp > 35 && forecast.rainProbability < 20) {
+          this.logger.warn(
+            `[SMART ADVICE] Hôm nay trời nắng gắt (Nhiệt độ dự báo: ${forecast.avgTemp}°C). Bà con nên có phương án tưới bù nước sớm để cây tránh mất nước.`,
+          );
+        }
+      }
+    } catch (err) {
+      this.logger.error('Lỗi truy vấn dữ liệu thời tiết: ' + err.message);
+    }
+
+    const { temp, soilMoisture, lux } = currentReading;
+
+    if (activeStage.tempMin !== null && temp < activeStage.tempMin) {
+      this.logger.warn(`[CẢNH BÁO] Nhiệt độ (${temp}°C) quá thấp. Ngưỡng: >= ${activeStage.tempMin}°C (${activeStage.name})`);
+    }
+    if (activeStage.tempMax !== null && temp > activeStage.tempMax) {
+      this.logger.warn(`[CẢNH BÁO] Nhiệt độ (${temp}°C) quá cao. Ngưỡng: <= ${activeStage.tempMax}°C (${activeStage.name})`);
+      if (activeStage.moistureMin === null || soilMoisture < activeStage.moistureMin) {
+        shouldTurnOnPump = true;
+      }
+    }
+
+    if (activeStage.moistureMin !== null && soilMoisture < activeStage.moistureMin) {
+      this.logger.warn(`[CẢNH BÁO] Độ ẩm đất (${soilMoisture.toFixed(1)}%) dưới mức yêu cầu. Ngưỡng: >= ${activeStage.moistureMin}% (${activeStage.name})`);
+      shouldTurnOnPump = true;
+    }
+    if (activeStage.moistureMax !== null && soilMoisture > activeStage.moistureMax) {
+      this.logger.warn(`[CẢNH BÁO] Độ ẩm đất (${soilMoisture.toFixed(1)}%) quá cao. Ngưỡng: <= ${activeStage.moistureMax}% (${activeStage.name}). Tắt bơm để tránh ngập úng.`);
+      forceOffDueToHighMoisture = true;
+    }
+
+    if (lux !== undefined) {
+      if (activeStage.lightMin !== null && lux < activeStage.lightMin) {
+        this.logger.warn(`[CẢNH BÁO] Cường độ sáng (${lux} lux) thấp. Cần >= ${activeStage.lightMin} lux (${activeStage.name})`);
+      }
+      if (activeStage.lightMax !== null && lux > activeStage.lightMax) {
+        this.logger.warn(`[CẢNH BÁO] Cường độ sáng (${lux} lux) cao. Cần <= ${activeStage.lightMax} lux (${activeStage.name})`);
+      }
+    }
+
+    if (forceOffDueToHighMoisture) {
+      this.logger.log(`[OVERRIDE] Đất quá ướt (${soilMoisture.toFixed(1)}% > ${activeStage.moistureMax}%). Tắt bơm để tránh ngập úng gốc cây.`);
+      shouldTurnOnPump = false;
+    } else if (blockPumpDueToWeather && soilMoisture > 15) {
+      this.logger.log(`[OVERRIDE] Bơm bị vô hiệu hóa vì dự báo có mưa, dù các chỉ số khác có thể yêu cầu bật bơm.`);
+      shouldTurnOnPump = false;
+    } else if (blockPumpDueToWeather && soilMoisture <= 15) {
+      this.logger.warn(`[EMERGENCY] Độ ẩm đất QUÁ THẤP (${soilMoisture.toFixed(1)}%), bỏ qua dự báo thời tiết và tiến hành bật bơm khẩn cấp cứu cây!`);
+      shouldTurnOnPump = true;
+    }
+
+    if (forcePublish) {
+      return this.triggerPump(shouldTurnOnPump);
+    }
+    return this.autoTriggerPump(shouldTurnOnPump);
   }
 
   async manualToggle(isOn: boolean) {
@@ -82,7 +206,7 @@ export class PumpService implements OnModuleInit {
     const stateStr = isOn ? 'ON' : 'OFF';
     const payload = JSON.stringify({ state: stateStr });
     
-    this.mqttClient.publish(this.MQTT_TOPIC, payload, { qos: 0 }, (error) => {
+    this.mqttClient.publish(this.MQTT_TOPIC, payload, { qos: 1 }, (error) => {
       if (error) {
         this.logger.error(`Failed to publish MQTTS -> ${this.MQTT_TOPIC}: ${payload}`, error);
       } else {

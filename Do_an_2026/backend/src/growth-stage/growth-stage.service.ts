@@ -1,11 +1,15 @@
 import { Injectable, OnModuleInit, Logger } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { PumpService } from '../pump/pump.service';
 
 @Injectable()
 export class GrowthStageService implements OnModuleInit {
   private readonly logger = new Logger(GrowthStageService.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly pumpService: PumpService,
+  ) {}
 
   async onModuleInit() {
     await this.seedDefaultStages();
@@ -90,10 +94,13 @@ export class GrowthStageService implements OnModuleInit {
     });
     
     // 2. Activate the specified stage
-    return this.prisma.growthStage.update({
+    const updated = await this.prisma.growthStage.update({
       where: { id },
       data: { isActive: true },
     });
+    this.pumpService.evaluateAutoControl()
+      .catch(err => this.logger.error('Auto pump re-evaluation failed: ' + err.message));
+    return updated;
   }
 
   async create(data: any) {
@@ -114,10 +121,13 @@ export class GrowthStageService implements OnModuleInit {
         data: { isActive: false },
       });
     }
-    return this.prisma.growthStage.update({
+    const updated = await this.prisma.growthStage.update({
       where: { id },
       data,
     });
+    this.pumpService.evaluateAutoControl()
+      .catch(err => this.logger.error('Auto pump re-evaluation failed: ' + err.message));
+    return updated;
   }
 
   async delete(id: string) {

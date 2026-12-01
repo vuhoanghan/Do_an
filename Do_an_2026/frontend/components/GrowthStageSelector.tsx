@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
-import { Leaf, Thermometer, Activity, Sun, Beaker, Settings2 } from 'lucide-react';
+import { Leaf, Thermometer, Activity, Sun, Settings2 } from 'lucide-react';
 import GrowthStageManagerModal from './GrowthStageManagerModal';
 import { API_URL } from './config';
 
@@ -15,9 +15,6 @@ interface GrowthStage {
   moistureMax: number;
   lightMin: number;
   lightMax: number;
-  nitrogenRatio: number;
-  phosphorusRatio: number;
-  potassiumRatio: number;
   fertilizerAmount: string;
   isActive: boolean;
 }
@@ -125,10 +122,6 @@ export default function GrowthStageSelector() {
             <div className="flex items-center">
               <Sun className="h-4 w-4 mr-1 text-orange-500" />
               <span>{activeStage.lightMin/1000}k - {activeStage.lightMax/1000}k lux</span>
-            </div>
-            <div className="flex items-center">
-              <Beaker className="h-4 w-4 mr-1 text-purple-500" />
-              <span>NPK {activeStage.nitrogenRatio}:{activeStage.phosphorusRatio}:{activeStage.potassiumRatio}</span>
             </div>
           </div>
           <div className="mt-2 text-xs bg-white p-2 rounded border border-green-100">

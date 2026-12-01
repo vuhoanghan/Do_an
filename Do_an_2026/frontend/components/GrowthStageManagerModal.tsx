@@ -14,9 +14,6 @@ interface GrowthStage {
   moistureMax: number;
   lightMin: number;
   lightMax: number;
-  nitrogenRatio: number;
-  phosphorusRatio: number;
-  potassiumRatio: number;
   fertilizerAmount: string;
   isActive?: boolean;
 }
@@ -30,9 +27,6 @@ const DEFAULT_STAGE: GrowthStage = {
   moistureMax: 0,
   lightMin: 0,
   lightMax: 0,
-  nitrogenRatio: 0,
-  phosphorusRatio: 0,
-  potassiumRatio: 0,
   fertilizerAmount: ''
 };
 
@@ -94,9 +88,6 @@ export default function GrowthStageManagerModal({ isOpen, onClose, onRefresh }: 
       moistureMax: Number(editingStage.moistureMax),
       lightMin: Number(editingStage.lightMin),
       lightMax: Number(editingStage.lightMax),
-      nitrogenRatio: Number(editingStage.nitrogenRatio),
-      phosphorusRatio: Number(editingStage.phosphorusRatio),
-      potassiumRatio: Number(editingStage.potassiumRatio)
     };
 
     try {
@@ -258,30 +249,6 @@ export default function GrowthStageManagerModal({ isOpen, onClose, onRefresh }: 
                     <input type="number" className="w-full border rounded p-2"
                       value={editingStage.lightMax} onChange={e => setEditingStage({...editingStage, lightMax: parseInt(e.target.value)})}
                     />
-                   </div>
-
-                   <div className="md:col-span-2 border-t pt-3 mt-1">
-                      <p className="font-semibold text-gray-700 mb-2">Tỉ lệ phân bón (Gợi ý)</p>
-                      <div className="grid grid-cols-3 gap-2">
-                         <div>
-                           <label className="block text-xs text-gray-500">Nitơ (N)</label>
-                           <input type="number" className="w-full border rounded p-1"
-                             value={editingStage.nitrogenRatio} onChange={e => setEditingStage({...editingStage, nitrogenRatio: parseFloat(e.target.value)})}
-                           />
-                         </div>
-                         <div>
-                           <label className="block text-xs text-gray-500">Photpho (P)</label>
-                           <input type="number" className="w-full border rounded p-1"
-                             value={editingStage.phosphorusRatio} onChange={e => setEditingStage({...editingStage, phosphorusRatio: parseFloat(e.target.value)})}
-                           />
-                         </div>
-                         <div>
-                           <label className="block text-xs text-gray-500">Kali (K)</label>
-                           <input type="number" className="w-full border rounded p-1"
-                             value={editingStage.potassiumRatio} onChange={e => setEditingStage({...editingStage, potassiumRatio: parseFloat(e.target.value)})}
-                           />
-                         </div>
-                      </div>
                    </div>
 
                    <div className="md:col-span-2">

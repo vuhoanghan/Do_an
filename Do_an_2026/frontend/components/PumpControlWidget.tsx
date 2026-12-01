@@ -33,14 +33,14 @@ export default function PumpControlWidget() {
     return () => clearInterval(interval);
   }, []);
 
-  const handleToggleMode = async () => {
-    if (!pumpState) return;
+  const handleSetMode = async (targetAuto: boolean) => {
+    if (!pumpState || pumpState.isAuto === targetAuto) return;
     setIsToggling(true);
     try {
       await fetch(`${API_URL}/api/pump/mode`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ isAuto: !pumpState.isAuto }),
+        body: JSON.stringify({ isAuto: targetAuto }),
       });
       await fetchPumpState();
     } catch (err) {
@@ -89,33 +89,33 @@ export default function PumpControlWidget() {
         </div>
       </div>
 
-      <div className="flex items-center justify-between mt-6">
-        <div>
-          <p className="text-sm font-semibold text-gray-700">Chế độ hoạt động</p>
-          <div className="flex items-center mt-2 space-x-2">
+      <div className="flex items-start justify-between gap-4 mt-6">
+        <div className="flex-1 min-w-0">
+          <p className="text-sm font-semibold text-gray-700 mb-2">Chế độ hoạt động</p>
+          <div className="inline-flex w-full rounded-xl bg-gray-100 p-1">
             <button
-              onClick={handleToggleMode}
+              onClick={() => handleSetMode(true)}
               disabled={isToggling}
-              className={`px-4 py-2 rounded-l-lg text-sm font-medium transition ${pumpState.isAuto ? 'bg-green-500 text-white shadow-inner' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'}`}
+              className={`flex-1 px-2.5 py-2 rounded-lg text-xs sm:text-sm font-medium leading-tight text-center transition ${pumpState.isAuto ? 'bg-green-500 text-white shadow-sm' : 'text-gray-600 hover:bg-gray-200/70'}`}
             >
               Tự động (Auto)
             </button>
             <button
-              onClick={handleToggleMode}
+              onClick={() => handleSetMode(false)}
               disabled={isToggling}
-              className={`px-4 py-2 rounded-r-lg text-sm font-medium transition ${!pumpState.isAuto ? 'bg-orange-500 text-white shadow-inner' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'}`}
+              className={`flex-1 px-2.5 py-2 rounded-lg text-xs sm:text-sm font-medium leading-tight text-center transition ${!pumpState.isAuto ? 'bg-orange-500 text-white shadow-sm' : 'text-gray-600 hover:bg-gray-200/70'}`}
             >
               Thủ công (Manual)
             </button>
           </div>
         </div>
 
-        <div className="flex flex-col items-center">
+        <div className="shrink-0 min-w-[84px] flex flex-col items-center text-center">
           <p className="text-sm font-semibold text-gray-700 mb-2">Thao tác</p>
           <button
             onClick={handleTogglePump}
             disabled={pumpState.isAuto || isToggling}
-            className={`p-3 rounded-full transition-all flex items-center justify-center shadow-md ${
+            className={`w-12 h-12 rounded-full transition-all flex items-center justify-center shadow-md ${
               pumpState.isAuto 
                 ? 'bg-gray-100 text-gray-400 cursor-not-allowed' 
                 : pumpState.isOn 
@@ -126,7 +126,9 @@ export default function PumpControlWidget() {
             <Power className="h-6 w-6" />
           </button>
           {!pumpState.isAuto && (
-            <span className="text-xs text-gray-500 mt-1">{pumpState.isOn ? 'Nhấn để Tắt' : 'Nhấn để Bật'}</span>
+            <span className="text-xs font-medium text-gray-500 mt-1.5 whitespace-nowrap text-center">
+              {pumpState.isOn ? 'Nhấn để Tắt' : 'Nhấn để Bật'}
+            </span>
           )}
         </div>
       </div>
