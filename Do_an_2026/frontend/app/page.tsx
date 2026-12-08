@@ -203,7 +203,7 @@ export default function DashboardPage() {
           </div>
 
           {/* Right Column / Widgets */}
-          <div className="space-y-8">
+          <div className="flex flex-col gap-8 lg:justify-center lg:gap-10 lg:pt-12">
              <section className="mt-2 md:mt-0">
                <PumpControlWidget />
              </section>
