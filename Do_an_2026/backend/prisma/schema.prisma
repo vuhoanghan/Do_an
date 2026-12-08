@@ -19,18 +19,6 @@ model SensorData {
   @@index([timestamp(sort: Desc)])
 }
 
-model WeatherData {
-  id              String   @id @default(uuid())
-  date            DateTime // Target forecast date
-  rainProbability Float
-  rainVolume      Float
-  avgTemp         Float
-  isForecast      Boolean  @default(true) // Distinguishes actual vs forecast data
-  createdAt       DateTime @default(now())
-
-  @@index([date(sort: Asc)])
-}
-
 model Predictions {
   id              String   @id @default(uuid())
   forecastDate    DateTime // The specific date in the future

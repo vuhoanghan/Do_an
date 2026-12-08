@@ -3,7 +3,6 @@ import { PrismaService } from '../prisma/prisma.service';
 
 const ALLOWED_TABLES = [
   'SensorData',
-  'WeatherData',
   'Predictions',
   'GrowthStage',
   'PumpState',
@@ -18,10 +17,9 @@ export class DbViewerController {
 
   @Get('api/tables')
   async getTableCounts() {
-    const [sensorData, weatherData, predictions, growthStage, pumpState, user] =
+    const [sensorData, predictions, growthStage, pumpState, user] =
       await Promise.all([
         this.prisma.sensorData.count(),
-        this.prisma.weatherData.count(),
         this.prisma.predictions.count(),
         this.prisma.growthStage.count(),
         this.prisma.pumpState.count(),
@@ -30,7 +28,6 @@ export class DbViewerController {
 
     return [
       { name: 'SensorData', count: sensorData },
-      { name: 'WeatherData', count: weatherData },
       { name: 'Predictions', count: predictions },
       { name: 'GrowthStage', count: growthStage },
       { name: 'PumpState', count: pumpState },
@@ -60,16 +57,6 @@ export class DbViewerController {
           this.prisma.sensorData.count(),
           this.prisma.sensorData.findMany({
             orderBy: { timestamp: 'desc' },
-            take,
-            skip,
-          }),
-        ]);
-        break;
-      case 'WeatherData':
-        [total, rows] = await Promise.all([
-          this.prisma.weatherData.count(),
-          this.prisma.weatherData.findMany({
-            orderBy: { date: 'desc' },
             take,
             skip,
           }),
@@ -303,7 +290,7 @@ export class DbViewerController {
   </div>
 
   <script>
-    const TABLES = ['SensorData', 'WeatherData', 'Predictions', 'GrowthStage', 'PumpState', 'User'];
+    const TABLES = ['SensorData', 'Predictions', 'GrowthStage', 'PumpState', 'User'];
     let activeTable = 'SensorData';
     let tableCounts = {};
     let currentRows = [];

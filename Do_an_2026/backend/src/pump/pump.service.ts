@@ -113,7 +113,7 @@ export class PumpService implements OnModuleInit {
   }
 
   /**
-   * Evaluate latest (or provided) sensor data against active growth stage & weather forecast
+   * Evaluate latest (or provided) sensor data against active growth stage
    * and trigger the pump accordingly when in Auto mode.
    */
   async evaluateAutoControl(reading?: AutoSensorReading, forcePublish = false) {
@@ -145,40 +145,7 @@ export class PumpService implements OnModuleInit {
     }
 
     let shouldTurnOnPump = false;
-    let blockPumpDueToWeather = false;
     let forceOffDueToHighMoisture = false;
-
-    const now = new Date();
-    const tomorrow = new Date(now.getTime() + 24 * 60 * 60 * 1000);
-
-    try {
-      const forecast = await this.prisma.weatherData.findFirst({
-        where: {
-          isForecast: true,
-          date: {
-            gte: now,
-            lte: tomorrow,
-          },
-        },
-        orderBy: { createdAt: 'desc' },
-      });
-
-      if (forecast) {
-        if (forecast.rainVolume > 5 || (forecast.rainProbability > 70 && forecast.rainVolume > 2)) {
-          this.logger.warn(
-            `[SMART ADVICE] Dự báo có mưa (Xác suất: ${forecast.rainProbability}%, Lượng mưa: ${forecast.rainVolume}mm). Hệ thống tự động chặn bơm tưới để tránh ngập úng gốc cây.`,
-          );
-          blockPumpDueToWeather = true;
-        }
-        if (forecast.avgTemp > 35 && forecast.rainProbability < 20) {
-          this.logger.warn(
-            `[SMART ADVICE] Hôm nay trời nắng gắt (Nhiệt độ dự báo: ${forecast.avgTemp}°C). Bà con nên có phương án tưới bù nước sớm để cây tránh mất nước.`,
-          );
-        }
-      }
-    } catch (err) {
-      this.logger.error('Lỗi truy vấn dữ liệu thời tiết: ' + err.message);
-    }
 
     const { temp, soilMoisture, lux } = currentReading;
 
@@ -213,12 +180,6 @@ export class PumpService implements OnModuleInit {
     if (forceOffDueToHighMoisture) {
       this.logger.log(`[OVERRIDE] Đất quá ướt (${soilMoisture.toFixed(1)}% > ${activeStage.moistureMax}%). Tắt bơm để tránh ngập úng gốc cây.`);
       shouldTurnOnPump = false;
-    } else if (blockPumpDueToWeather && soilMoisture > 15) {
-      this.logger.log(`[OVERRIDE] Bơm bị vô hiệu hóa vì dự báo có mưa, dù các chỉ số khác có thể yêu cầu bật bơm.`);
-      shouldTurnOnPump = false;
-    } else if (blockPumpDueToWeather && soilMoisture <= 15) {
-      this.logger.warn(`[EMERGENCY] Độ ẩm đất QUÁ THẤP (${soilMoisture.toFixed(1)}%), bỏ qua dự báo thời tiết và tiến hành bật bơm khẩn cấp cứu cây!`);
-      shouldTurnOnPump = true;
     }
 
     if (forcePublish) {

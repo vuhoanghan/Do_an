@@ -69,7 +69,7 @@ export class SensorService {
     this.predictionService.predictFutureMoisture()
       .catch(err => this.logger.error('Prediction failed (non-fatal): ' + err.message));
 
-    // Check against active Growth Stage and weather forecast for auto pump control
+    // Check against active Growth Stage for auto pump control
     try {
       await this.pumpService.evaluateAutoControl({
         temp: data.temp,

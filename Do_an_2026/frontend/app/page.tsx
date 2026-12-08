@@ -3,7 +3,6 @@
 import React, { useEffect, useState } from 'react';
 import MonitoringCards from '../components/MonitoringCards';
 import HistoricalCharts from '../components/HistoricalCharts';
-import SmartAdviceWidget from '../components/SmartAdviceWidget';
 import GrowthStageSelector from '../components/GrowthStageSelector';
 import PumpControlWidget from '../components/PumpControlWidget';
 import AuthGuard from '../components/AuthGuard';
@@ -210,9 +209,6 @@ export default function DashboardPage() {
              </section>
              <section>
                <GrowthStageSelector />
-             </section>
-             <section>
-               <SmartAdviceWidget />
              </section>
           </div>
 
