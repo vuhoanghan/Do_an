@@ -15,7 +15,6 @@ interface GrowthStage {
   moistureMax: number;
   lightMin: number;
   lightMax: number;
-  fertilizerAmount: string;
   isActive: boolean;
 }
 
@@ -123,9 +122,6 @@ export default function GrowthStageSelector() {
               <Sun className="h-4 w-4 mr-1 text-orange-500" />
               <span>{activeStage.lightMin/1000}k - {activeStage.lightMax/1000}k lux</span>
             </div>
-          </div>
-          <div className="mt-2 text-xs bg-white p-2 rounded border border-green-100">
-            <strong>Bón phân:</strong> {activeStage.fertilizerAmount}
           </div>
         </div>
       )}

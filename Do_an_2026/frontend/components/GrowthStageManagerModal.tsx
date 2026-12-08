@@ -14,7 +14,6 @@ interface GrowthStage {
   moistureMax: number;
   lightMin: number;
   lightMax: number;
-  fertilizerAmount: string;
   isActive?: boolean;
 }
 
@@ -26,8 +25,7 @@ const DEFAULT_STAGE: GrowthStage = {
   moistureMin: 0,
   moistureMax: 0,
   lightMin: 0,
-  lightMax: 0,
-  fertilizerAmount: ''
+  lightMax: 0
 };
 
 interface Props {
@@ -250,17 +248,6 @@ export default function GrowthStageManagerModal({ isOpen, onClose, onRefresh }: 
                       value={editingStage.lightMax} onChange={e => setEditingStage({...editingStage, lightMax: parseInt(e.target.value)})}
                     />
                    </div>
-
-                   <div className="md:col-span-2">
-                    <label className="block text-gray-600 mb-1">Chỉ định Liều lượng (Text)</label>
-                    <input 
-                      type="text"
-                      className="w-full border rounded p-2 focus:ring-green-500 focus:border-green-500"
-                      value={editingStage.fertilizerAmount}
-                      onChange={e => setEditingStage({...editingStage, fertilizerAmount: e.target.value})}
-                      placeholder="VD: 1 - 1.2kg/gốc"
-                    />
-                  </div>
                 </div>
 
                 <div className="mt-6 flex justify-end space-x-3">

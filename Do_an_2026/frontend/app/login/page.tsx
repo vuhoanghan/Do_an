@@ -78,9 +78,8 @@ export default function LoginPage() {
 
       {/* Login Card */}
       <div
-        className={`relative w-full max-w-md transition-all duration-700 ease-out ${
-          mounted ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-8'
-        }`}
+        className={`relative w-full max-w-md transition-all duration-700 ease-out ${mounted ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-8'
+          }`}
       >
         {/* Glow effect behind card */}
         <div className="absolute -inset-1 bg-gradient-to-r from-emerald-500/20 via-green-500/20 to-emerald-500/20 rounded-3xl blur-xl"></div>
@@ -186,7 +185,7 @@ export default function LoginPage() {
           {/* Footer */}
           <div className="mt-8 text-center">
             <p className="text-white/20 text-xs font-medium">
-              AgriSmart IoT Platform &bull; ĐATN 2025
+              AgriSmart IoT Platform &bull; ĐATN 2026
             </p>
           </div>
         </div>

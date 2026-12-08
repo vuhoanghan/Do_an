@@ -99,6 +99,7 @@ export class GrowthStageService implements OnModuleInit {
       data: { isActive: true },
     });
     this.pumpService.evaluateAutoControl()
+      .then(() => this.pumpService.publishPumpConfig())
       .catch(err => this.logger.error('Auto pump re-evaluation failed: ' + err.message));
     return updated;
   }
@@ -126,6 +127,7 @@ export class GrowthStageService implements OnModuleInit {
       data,
     });
     this.pumpService.evaluateAutoControl()
+      .then(() => this.pumpService.publishPumpConfig())
       .catch(err => this.logger.error('Auto pump re-evaluation failed: ' + err.message));
     return updated;
   }

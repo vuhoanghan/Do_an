@@ -1,4 +1,5 @@
 import { Injectable, Logger, OnModuleInit, BadRequestException } from '@nestjs/common';
+import { Interval } from '@nestjs/schedule';
 import { PrismaService } from '../prisma/prisma.service';
 import * as mqtt from 'mqtt';
 
@@ -12,6 +13,8 @@ export interface AutoSensorReading {
 export class PumpService implements OnModuleInit {
   private readonly logger = new Logger(PumpService.name);
   private readonly MQTT_TOPIC = 'bkhn/thang/pump/control';
+  private readonly MQTT_CONFIG_TOPIC = 'bkhn/thang/pump/config';
+  private readonly MQTT_HEARTBEAT_TOPIC = 'bkhn/thang/backend/heartbeat';
   private mqttClient: mqtt.MqttClient;
 
   constructor(private prisma: PrismaService) {
@@ -25,6 +28,10 @@ export class PumpService implements OnModuleInit {
     
     this.mqttClient.on('connect', () => {
       this.logger.log('MQTTS Client connected to HiveMQ Cloud for Pump Control');
+      this.publishPumpConfig().catch((err) =>
+        this.logger.error('Failed to publish initial pump config: ' + err.message),
+      );
+      this.publishHeartbeat();
     });
 
     this.mqttClient.on('error', (err) => {
@@ -47,6 +54,41 @@ export class PumpService implements OnModuleInit {
     }
   }
 
+  @Interval(15000)
+  publishHeartbeat() {
+    if (this.mqttClient?.connected) {
+      this.mqttClient.publish(
+        this.MQTT_HEARTBEAT_TOPIC,
+        JSON.stringify({ online: true, ts: Date.now() }),
+        { qos: 0, retain: false },
+      );
+    }
+  }
+
+  async publishPumpConfig() {
+    if (!this.mqttClient?.connected) return;
+    const [state, activeStage] = await Promise.all([
+      this.getPumpState(),
+      this.prisma.growthStage.findFirst({ where: { isActive: true } }),
+    ]);
+
+    const configPayload = JSON.stringify({
+      isAuto: state.isAuto,
+      isOn: state.isOn,
+      moistureMin: activeStage?.moistureMin ?? 70,
+      moistureMax: activeStage?.moistureMax ?? 80,
+      tempMax: activeStage?.tempMax ?? 30,
+    });
+
+    this.mqttClient.publish(this.MQTT_CONFIG_TOPIC, configPayload, { qos: 1, retain: true }, (error) => {
+      if (error) {
+        this.logger.error(`Failed to publish MQTTS -> ${this.MQTT_CONFIG_TOPIC}: ${configPayload}`, error);
+      } else {
+        this.logger.log(`Published retained config -> ${this.MQTT_CONFIG_TOPIC}: ${configPayload}`);
+      }
+    });
+  }
+
   async getPumpState() {
     let state = await this.prisma.pumpState.findUnique({ where: { id: 1 } });
     if (!state) {
@@ -62,8 +104,11 @@ export class PumpService implements OnModuleInit {
     });
     this.logger.log(`Pump mode changed. isAuto: ${isAuto}`);
     if (isAuto) {
-      return this.evaluateAutoControl(undefined, true);
+      const evaluated = await this.evaluateAutoControl(undefined, true);
+      await this.publishPumpConfig();
+      return evaluated;
     }
+    await this.publishPumpConfig();
     return updated;
   }
 
@@ -219,6 +264,7 @@ export class PumpService implements OnModuleInit {
       where: { id: 1 },
       data: { isOn },
     });
+    await this.publishPumpConfig();
     return updated;
   }
 }

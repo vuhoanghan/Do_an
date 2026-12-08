@@ -12,6 +12,7 @@
 #include <ArduinoJson.h>
 #include <time.h>             // Thư viện xử lý thời gian tiêu chuẩn C
 #include <esp_task_wdt.h>     // Thư viện Watchdog Timer chống treo cứng phần cứng
+#include <Preferences.h>      // Lưu cấu hình Auto/ngưỡng ẩm vào Flash NVS phòng mất điện/offline
 
 #define WDT_TIMEOUT 45        // Tăng lên 45 giây để thoải mái thời gian đợi kết nối/Modbus
 
@@ -26,6 +27,8 @@ const char* mqtt_user = "daonhattan";
 const char* mqtt_pass = "Qwe12345";                  
 const char* mqtt_topic = "api/sensor-data";                  
 const char* pump_cmd_topic = "bkhn/thang/pump/control";
+const char* pump_cfg_topic = "bkhn/thang/pump/config";
+const char* backend_hb_topic = "bkhn/thang/backend/heartbeat";
 
 
 // --- CHỨNG CHỈ CA ROOT LETS ENCRYPT (ISRG ROOT X1) CỦA HIVEMQ ---
@@ -67,30 +70,42 @@ const char* CA_CERTIFICATE =
 #define RELAY_PIN         26
 #define SD_CS_PIN         5
 
-HardwareSerial ModbusSerial(2); 
+// Hằng số hiệu chuẩn cảm biến đất khớp với Backend (sensor.service.ts)
+const float SOIL_ADC_DRY = 2627.0f; // 0%
+const float SOIL_ADC_WET = 884.0f;  // 100%
 
 Adafruit_BME280 bme;
 BH1750 lightMeter;
 RTC_DS3231 rtc;
+Preferences prefs;
 
 WiFiClientSecure espClient;
 PubSubClient mqttClient(espClient);
-
-const byte npkRequestFrame[] = {0x01, 0x03, 0x00, 0x1E, 0x00, 0x03, 0x65, 0xCD};
-byte npkResponseBuffer[11];
 
 // Thiết lập định thời gửi tin: 15 phút (900000 ms)
 unsigned long previousMillis = -900000;  
 const unsigned long interval = 900000;   
 
 bool sdCardReady = false;
+bool hasOfflineData = false;
+unsigned long lastSdSyncMillis = 0;
+const unsigned long sdSyncIntervalMs = 5000; // Đồng bộ bù mỗi 5 giây ngay khi Backend online lại
 unsigned long lastMqttRetryAttempt = 0; // Quản lý thời gian thử lại MQTT phi tuần tự
 bool isPumpOn = false;
 int lastSentSoilRaw = -1;
 unsigned long lastFastPublishMillis = 0;
 const unsigned long pumpActivePublishInterval = 5000; // Khi bơm đang chạy, gửi cập nhật mỗi 5 giây
 const unsigned long soilChangeDebounceMs = 3000;      // Gửi ngay sau 3 giây nếu độ ẩm đất thay đổi đáng kể
-const int soilChangeThreshold = 150;                  // Ngưỡng thay đổi ADC để kích hoạt gửi nhanh
+const int soilChangeThreshold = 60;                   // Ngưỡng thay đổi ADC (~3.4%) để kích hoạt gửi nhanh
+
+// Trạng thái cấu hình đồng bộ từ Backend & kiểm tra Backend còn sống hay đã tắt
+bool isAutoMode = true;
+float localMoistureMin = 70.0f;
+float localMoistureMax = 80.0f;
+unsigned long lastBackendSeenMillis = 0;
+unsigned long mqttConnectedAtMillis = 0;
+bool hasSeenBackendOnce = false;
+const unsigned long backendTimeoutMs = 45000;         // Quá 45s không thấy heartbeat -> coi như máy tính/Backend đã tắt
 
 void connectWiFi() {
   Serial.print("Đang kết nối Wi-Fi lần đầu...");
@@ -125,8 +140,11 @@ bool reconnectMqtt() {
     
     if (mqttClient.connect(clientId.c_str(), mqtt_user, mqtt_pass)) {
       Serial.println("Kết nối bảo mật THÀNH CÔNG!");
-      mqttClient.subscribe(pump_cmd_topic);
-      Serial.println("Đã Subscribe topic điều khiển bơm!");
+      mqttConnectedAtMillis = millis();
+      mqttClient.subscribe(pump_cmd_topic, 1);
+      mqttClient.subscribe(pump_cfg_topic, 1);
+      mqttClient.subscribe(backend_hb_topic);
+      Serial.println("Đã Subscribe các topic điều khiển, cấu hình & heartbeat!");
       return true;
     } else {
       Serial.printf("Thất bại, rc=%d. Sẽ thử lại ở chu kỳ sau.\n", mqttClient.state());
@@ -146,7 +164,7 @@ uint32_t getAvailableTimestamp() {
   return rtcNow.unixtime();
 }
 
-String buildJsonString(uint32_t epochTime, float t, float h, float lx, int soil, int n, int p, int k) {
+String buildJsonString(uint32_t epochTime, float t, float h, float lx, int soil) {
   StaticJsonDocument<512> doc; 
   doc["device_id"] = "ESP32_Peach_Node";
   doc["timestamp"] = epochTime; 
@@ -154,23 +172,21 @@ String buildJsonString(uint32_t epochTime, float t, float h, float lx, int soil,
   doc["hum"] = h;
   doc["lux"] = lx;
   doc["soil"] = (float)soil; 
-  doc["nitrogen"] = (float)n;
-  doc["phosphorus"] = (float)p;
-  doc["potassium"] = (float)k;
   
   String output;
   serializeJson(doc, output);
   return output;
 }
 
-void saveDataToSD(uint32_t epochTime, float t, float h, float lx, int soil, int n, int p, int k) {
+void saveDataToSD(uint32_t epochTime, float t, float h, float lx, int soil) {
   if (!sdCardReady) return;
   
-  File dataFile = SD.open("/offline_data.csv", FILE_WRITE);
+  File dataFile = SD.open("/offline_data.csv", FILE_APPEND);
   if (dataFile) {
-    dataFile.printf("%u,%.2f,%.2f,%.2f,%d,%d,%d,%d\n", 
-                    epochTime, t, h, lx, soil, n, p, k);
+    dataFile.printf("%u,%.2f,%.2f,%.2f,%d\n", 
+                    epochTime, t, h, lx, soil);
     dataFile.close();
+    hasOfflineData = true;
     Serial.println("[SD] -> Đã lưu gói dữ liệu đệm an toàn vào thẻ nhớ.");
   } else {
     Serial.println("[SD] -> Thất bại! Không mở được file đệm để lưu.");
@@ -181,11 +197,22 @@ void saveDataToSD(uint32_t epochTime, float t, float h, float lx, int soil, int 
 void syncOfflineData() {
   if (!sdCardReady) return;
   if (WiFi.status() != WL_CONNECTED || !mqttClient.connected()) return;
-  if (!SD.exists("/offline_data.csv")) return;
+  if (!SD.exists("/offline_data.csv")) {
+    hasOfflineData = false;
+    return;
+  }
   
-  Serial.println("\n[SD] Phát hiện vết dữ liệu offline cũ! Tiến hành đồng bộ bù qua MQTTS...");
   File dataFile = SD.open("/offline_data.csv", FILE_READ);
   if (!dataFile) return;
+
+  if (dataFile.size() == 0) {
+    dataFile.close();
+    SD.remove("/offline_data.csv");
+    hasOfflineData = false;
+    return;
+  }
+  
+  Serial.println("\n[SD] Phát hiện vết dữ liệu offline cũ! Tiến hành đồng bộ bù qua MQTTS...");
   
   // Tạo file tạm để chứa các dòng chưa gửi được (nếu tiến trình đồng bộ bị ngắt quãng giữa chừng)
   File tempFile = SD.open("/temp_data.csv", FILE_WRITE);
@@ -195,6 +222,7 @@ void syncOfflineData() {
   }
   
   int syncedCount = 0;
+  bool hasRemainingLines = false;
   const int maxSyncPerCycle = 10; // Giới hạn chỉ gửi tối đa 10 gói tin mỗi lần để tránh sụt nguồn & tràn RAM
   
   while (dataFile.available()) {
@@ -208,7 +236,7 @@ void syncOfflineData() {
       
       bool currentLineSynced = false;
       
-      if (syncedCount < maxSyncPerCycle) {
+      if (syncedCount < maxSyncPerCycle && mqttClient.connected()) {
         String tokens[8];
         int tokenCount = 0;
         int lastIdx = 0;
@@ -222,22 +250,20 @@ void syncOfflineData() {
         }
         tokens[tokenCount++] = line.substring(lastIdx); 
         
-        if (tokenCount == 8) {
+        if (tokenCount >= 5) {
           uint32_t t_time = strtoul(tokens[0].c_str(), NULL, 10);
           float t_temp  = tokens[1].toFloat();
           float t_hum   = tokens[2].toFloat();
           float t_lux   = tokens[3].toFloat();
           int t_soil    = tokens[4].toInt();
-          int t_n       = tokens[5].toInt();
-          int t_p       = tokens[6].toInt();
-          int t_k       = tokens[7].toInt();
           
-          String jsonPayload = buildJsonString(t_time, t_temp, t_hum, t_lux, t_soil, t_n, t_p, t_k);
+          String jsonPayload = buildJsonString(t_time, t_temp, t_hum, t_lux, t_soil);
           
           Serial.printf("[Tái đồng bộ MQTTS] Đang đẩy lại gói tin mốc: %u\n", t_time);
           if (mqttClient.publish(mqtt_topic, jsonPayload.c_str())) {
             currentLineSynced = true;
             syncedCount++;
+            mqttClient.loop();
             delay(500); // Tăng giãn cách lên 500ms để giảm tải dòng tiêu thụ tức thời của module RF, tránh sụt áp
           }
         }
@@ -246,6 +272,7 @@ void syncOfflineData() {
       // Nếu dòng này chưa được gửi (do quá giới hạn cycle hoặc lỗi gửi), lưu tạm vào file temp
       if (!currentLineSynced) {
         tempFile.println(line);
+        hasRemainingLines = true;
       }
     }
   }
@@ -253,18 +280,23 @@ void syncOfflineData() {
   dataFile.close();
   tempFile.close();
   
-  // Dọn dẹp file bằng cách đổi tên file tạm thành file chính thức (Rename chỉ tốn 5-10ms)
+  // Dọn dẹp file: nếu còn dữ liệu chưa gửi hết thì đổi tên file tạm, ngược lại xóa hẳn để tránh file rỗng
   SD.remove("/offline_data.csv");
-  if (SD.exists("/temp_data.csv")) {
+  if (hasRemainingLines) {
     if (SD.rename("/temp_data.csv", "/offline_data.csv")) {
-      Serial.println("[SD] -> Đã cập nhật file dữ liệu offline thành công.");
+      hasOfflineData = true;
+      Serial.println("[SD] -> Còn dữ liệu chưa gửi hết, sẽ đồng bộ tiếp sau 5 giây.");
     } else {
       Serial.println("[SD] -> Lỗi đổi tên file tạm!");
     }
+  } else {
+    SD.remove("/temp_data.csv");
+    hasOfflineData = false;
+    Serial.println("[SD] -> Đã đồng bộ xong toàn bộ dữ liệu offline và dọn sạch file đệm.");
   }
   
   if (syncedCount > 0) {
-    Serial.printf("[SD] -> Đã đồng bộ thành công %d gói tin cũ trong chu kỳ này.\n", syncedCount);
+    Serial.printf("[SD] -> Đã đồng bộ thành công %d gói tin cũ trong đợt này.\n", syncedCount);
   }
 }
 
@@ -273,8 +305,49 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
   for (int i = 0; i < length; i++) {
     message += (char)payload[i];
   }
+
+  String topicStr = String(topic);
+
+  if (topicStr == String(backend_hb_topic)) {
+    lastBackendSeenMillis = millis();
+    hasSeenBackendOnce = true;
+    return;
+  }
+
+  if (topicStr == String(pump_cfg_topic)) {
+    StaticJsonDocument<256> doc;
+    DeserializationError error = deserializeJson(doc, message);
+    if (!error) {
+      if (doc.containsKey("isAuto")) {
+        bool newAuto = doc["isAuto"];
+        if (newAuto != isAutoMode) {
+          isAutoMode = newAuto;
+          prefs.putBool("isAuto", isAutoMode);
+        }
+      }
+      if (doc.containsKey("moistureMin") && !doc["moistureMin"].isNull()) {
+        float newMin = doc["moistureMin"];
+        if (abs(newMin - localMoistureMin) > 0.01f) {
+          localMoistureMin = newMin;
+          prefs.putFloat("mMin", localMoistureMin);
+        }
+      }
+      if (doc.containsKey("moistureMax") && !doc["moistureMax"].isNull()) {
+        float newMax = doc["moistureMax"];
+        if (abs(newMax - localMoistureMax) > 0.01f) {
+          localMoistureMax = newMax;
+          prefs.putFloat("mMax", localMoistureMax);
+        }
+      }
+      Serial.printf("[MQTT] -> Đồng bộ cấu hình: isAuto=%d, Min=%.1f%%, Max=%.1f%%\n",
+                    isAutoMode, localMoistureMin, localMoistureMax);
+    }
+    return;
+  }
   
-  if (String(topic) == String(pump_cmd_topic)) {
+  if (topicStr == String(pump_cmd_topic)) {
+    lastBackendSeenMillis = millis();
+    hasSeenBackendOnce = true;
     StaticJsonDocument<256> doc;
     DeserializationError error = deserializeJson(doc, message);
     if (!error) {
@@ -296,8 +369,14 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
 
 void setup() {
   Serial.begin(115200);
-  ModbusSerial.begin(9600, SERIAL_8N1, 16, 17); 
   
+  prefs.begin("agri-cfg", false);
+  isAutoMode = prefs.getBool("isAuto", true);
+  localMoistureMin = prefs.getFloat("mMin", 70.0f);
+  localMoistureMax = prefs.getFloat("mMax", 80.0f);
+  Serial.printf("-> [NVS] Tải cấu hình đã lưu: isAuto=%d, Min=%.1f%%, Max=%.1f%%\n",
+                isAutoMode, localMoistureMin, localMoistureMax);
+
   digitalWrite(RELAY_PIN, LOW); // Đảm bảo rơ-le tắt khi khởi động (Active-HIGH)
   pinMode(RELAY_PIN, OUTPUT);
 
@@ -347,6 +426,20 @@ void setup() {
   if (SD.begin(SD_CS_PIN)) {
     Serial.println("Thành công!");
     sdCardReady = true;
+    if (SD.exists("/offline_data.csv")) {
+      File checkFile = SD.open("/offline_data.csv", FILE_READ);
+      if (checkFile) {
+        bool nonEmpty = (checkFile.size() > 0);
+        checkFile.close();
+        if (nonEmpty) {
+          hasOfflineData = true;
+          Serial.println("[SD] Phát hiện dữ liệu offline chưa đồng bộ từ phiên trước.");
+        } else {
+          SD.remove("/offline_data.csv");
+          hasOfflineData = false;
+        }
+      }
+    }
   } else {
     Serial.println("Thất bại!");
     sdCardReady = false;
@@ -382,24 +475,53 @@ void loop() {
   }
   int soilMoistureRaw = sumMoisture / 10;
 
-  // Chỉ chạy logic Bơm Tự Động Nội Bộ khi MẤT KẾT NỐI MẠNG (Offline Fallback)
-  // Nếu có mạng, việc điều khiển (dù thủ công hay tự động) đều do Web/Backend quyết định!
-  if (!mqttClient.connected()) {
-    // Cơ chế Hysteresis (ngưỡng trễ) chống nháy relay
-    if (soilMoistureRaw > 2600) { // Ngưỡng bật bơm (đất khô)
-      digitalWrite(RELAY_PIN, HIGH);  // Module rơ le của bạn là Active-HIGH (HIGH = Bật)
-      isPumpOn = true;
-    } else if (soilMoistureRaw < 2400) { // Ngưỡng tắt bơm (đất đã ẩm)
-      digitalWrite(RELAY_PIN, LOW); // LOW = Tắt rơ le
-      isPumpOn = false;
+  unsigned long currentMillis = millis();
+
+  // Xác định Backend trên máy tính còn đang chạy hay đã tắt
+  bool backendOnline = false;
+  if (mqttClient.connected()) {
+    if (hasSeenBackendOnce) {
+      backendOnline = (currentMillis - lastBackendSeenMillis <= backendTimeoutMs);
+    } else {
+      // Đợi tối đa 20 giây sau khi kết nối MQTT để nhận heartbeat đầu tiên từ Backend
+      backendOnline = (currentMillis - mqttConnectedAtMillis < 20000);
     }
   }
 
-  unsigned long currentMillis = millis();
+  // Tự động đồng bộ ngay dữ liệu offline từ thẻ SD khi xác nhận Backend đã online trở lại (không phải đợi chu kỳ 15 phút)
+  if (sdCardReady && hasOfflineData && WiFi.status() == WL_CONNECTED &&
+      mqttClient.connected() && hasSeenBackendOnce && backendOnline &&
+      (lastSdSyncMillis == 0 || currentMillis - lastSdSyncMillis >= sdSyncIntervalMs)) {
+    lastSdSyncMillis = currentMillis;
+    syncOfflineData();
+  }
+
+  // Khi mất Wi-Fi/MQTT HOẶC máy tính (Backend) đã tắt -> ESP32 tự đo & điều khiển bơm tại chỗ nếu đang ở chế độ Auto
+  if (!backendOnline && isAutoMode) {
+    float soilPct = ((SOIL_ADC_DRY - (float)soilMoistureRaw) * 100.0f) / (SOIL_ADC_DRY - SOIL_ADC_WET);
+    if (soilPct < 0.0f) soilPct = 0.0f;
+    if (soilPct > 100.0f) soilPct = 100.0f;
+
+    float stopThreshold = min(100.0f, min(localMoistureMax, localMoistureMin + 2.0f));
+    if (soilPct < localMoistureMin) {
+      if (!isPumpOn) {
+        digitalWrite(RELAY_PIN, HIGH);
+        isPumpOn = true;
+        Serial.printf("[LOCAL AUTO] Backend Offline -> Đất khô (%.1f%% < %.1f%%) -> TỰ BẬT BƠM\n", soilPct, localMoistureMin);
+      }
+    } else if (soilPct >= stopThreshold) {
+      if (isPumpOn) {
+        digitalWrite(RELAY_PIN, LOW);
+        isPumpOn = false;
+        Serial.printf("[LOCAL AUTO] Backend Offline -> Đủ ẩm (%.1f%% >= %.1f%%) -> TỰ TẮT BƠM\n", soilPct, stopThreshold);
+      }
+    }
+  }
+
   bool periodicDue = (currentMillis - previousMillis >= interval);
-  bool initialPublishDue = (mqttClient.connected() && lastSentSoilRaw < 0 && (currentMillis - lastFastPublishMillis >= 1000));
-  bool pumpActiveDue = (mqttClient.connected() && isPumpOn && (currentMillis - lastFastPublishMillis >= pumpActivePublishInterval));
-  bool soilChangedDue = (mqttClient.connected() && lastSentSoilRaw >= 0 &&
+  bool initialPublishDue = (mqttClient.connected() && backendOnline && lastSentSoilRaw < 0 && (currentMillis - lastFastPublishMillis >= 1000));
+  bool pumpActiveDue = (mqttClient.connected() && backendOnline && isPumpOn && (currentMillis - lastFastPublishMillis >= pumpActivePublishInterval));
+  bool soilChangedDue = (mqttClient.connected() && backendOnline && lastSentSoilRaw >= 0 &&
                          abs(soilMoistureRaw - lastSentSoilRaw) >= soilChangeThreshold &&
                          (currentMillis - lastFastPublishMillis >= soilChangeDebounceMs));
 
@@ -407,63 +529,33 @@ void loop() {
     previousMillis = currentMillis;
     lastFastPublishMillis = currentMillis;
 
-    Serial.println("\n--- CHU KỲ ĐO ĐẠC & GỬI DỮ LIỆU LÊN CLOUD MQTTS (15 PHÚT/LẦN) ---");
+    Serial.println("\n--- CHU KỲ ĐO ĐẠC & GỬI DỮ LIỆU ---");
     uint32_t activeTimestamp = getAvailableTimestamp(); 
 
     float temp = bme.readTemperature();
     float hum = bme.readHumidity();
     float lux = lightMeter.readLightLevel();
 
-    // ---- KHỐI ĐỌC CẢM BIẾN NPK MODBUS (AN TOÀN KHI KHÔNG CẮM CẢM BIẾN) ----
-    int nitrogen = 0, phosphorus = 0, potassium = 0;
-    
-    while (ModbusSerial.available() > 0) {
-      ModbusSerial.read(); 
-    }
+    String currentPayload = buildJsonString(activeTimestamp, temp, hum, lux, soilMoistureRaw);
 
-    ModbusSerial.write(npkRequestFrame, sizeof(npkRequestFrame));
-    ModbusSerial.flush();
-
-    unsigned long startWait = millis();
-    // Chờ phản hồi phần cứng, kết hợp cho WDT ăn liên tục để tránh sập nguồn giữa chừng
-    while (ModbusSerial.available() < 11 && (millis() - startWait < 1000)) {
-      esp_task_wdt_reset();
-      delay(10); 
-    }
-
-    if (ModbusSerial.available() >= 11) {
-      for (int i = 0; i < 11; i++) {
-        npkResponseBuffer[i] = ModbusSerial.read();
-      }
-      if (npkResponseBuffer[0] == 0x01) {
-        nitrogen   = (npkResponseBuffer[3] << 8) | npkResponseBuffer[4];
-        phosphorus = (npkResponseBuffer[5] << 8) | npkResponseBuffer[6];
-        potassium  = (npkResponseBuffer[7] << 8) | npkResponseBuffer[8];
-        Serial.printf("-> Đọc NPK thành công: N=%d, P=%d, K=%d\n", nitrogen, phosphorus, potassium);
-      }
-    } else {
-      // Khi không cắm cảm biến NPK -> Luồng code rơi vào đây, in thông báo nhưng KHÔNG treo mạch
-      Serial.println("-> Cảnh báo: Không cắm cảm biến NPK hoặc cảm biến phản hồi Timeout. Gán giá trị mặc định = 0.");
-    }
-    // --------------------------------------------------------------------------
-
-    String currentPayload = buildJsonString(activeTimestamp, temp, hum, lux, soilMoistureRaw, nitrogen, phosphorus, potassium);
-
-    // Kiểm tra kết nối trước khi publish
-    if (WiFi.status() == WL_CONNECTED && mqttClient.connected()) {
-      syncOfflineData(); 
+    // Chỉ publish lên Cloud khi Backend đang online; nếu Backend tắt thì lưu thẻ SD để tự đồng bộ lại khi mở máy
+    if (WiFi.status() == WL_CONNECTED && mqttClient.connected() && backendOnline) {
+      if (hasOfflineData && hasSeenBackendOnce) {
+        lastSdSyncMillis = currentMillis;
+        syncOfflineData();
+      } 
       
-      Serial.printf("-> Có mạng: Đang publish gói tin Real-time. Timestamp: %u\n", activeTimestamp);
+      Serial.printf("-> Backend Online: Publish Real-time. Timestamp: %u | Soil ADC: %d\n", activeTimestamp, soilMoistureRaw);
       if (mqttClient.publish(mqtt_topic, currentPayload.c_str())) {
         lastSentSoilRaw = soilMoistureRaw;
         Serial.println("-> Publish lên HiveMQ thành công!");
       } else {
-        Serial.println("-> Lỗi kết nối tầng ứng dụng MQTT! Chuyển hướng lưu SD dự phòng.");
-        saveDataToSD(activeTimestamp, temp, hum, lux, soilMoistureRaw, nitrogen, phosphorus, potassium);
+        Serial.println("-> Lỗi publish MQTT! Chuyển hướng lưu SD dự phòng.");
+        saveDataToSD(activeTimestamp, temp, hum, lux, soilMoistureRaw);
       }
     } else {
-      Serial.printf("-> Mất mạng/MQTT: Tiến hành lưu dữ liệu tạm vào thẻ SD. Timestamp: %u\n", activeTimestamp);
-      saveDataToSD(activeTimestamp, temp, hum, lux, soilMoistureRaw, nitrogen, phosphorus, potassium);
+      Serial.printf("-> Mất mạng hoặc Backend Offline: Lưu dữ liệu vào thẻ SD. Timestamp: %u | Soil ADC: %d\n", activeTimestamp, soilMoistureRaw);
+      saveDataToSD(activeTimestamp, temp, hum, lux, soilMoistureRaw);
     }
   } 
 
