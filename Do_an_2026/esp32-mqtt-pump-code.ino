@@ -11,14 +11,15 @@
 #include <PubSubClient.h>     
 #include <ArduinoJson.h>
 #include <time.h>             // Thư viện xử lý thời gian tiêu chuẩn C
+#include <esp_sntp.h>         // Callback nhận sự kiện đồng bộ giờ NTP thành công
 #include <esp_task_wdt.h>     // Thư viện Watchdog Timer chống treo cứng phần cứng
 #include <Preferences.h>      // Lưu cấu hình Auto/ngưỡng ẩm vào Flash NVS phòng mất điện/offline
 
-#define WDT_TIMEOUT 45        // Tăng lên 45 giây để thoải mái thời gian đợi kết nối/Modbus
+#define WDT_TIMEOUT 45        // Watchdog 45 giây
 
 // --- CẤU HÌNH WI-FI ---
-const char* ssid = "Quynh Trang";
-const char* password = "0987198612";
+const char* ssid = "vuhoanghan";
+const char* password = "13052004";
 
 // --- CẤU HÌNH MQTTS HIVEMQ (CỔNG BẢO MẬT 8883) ---
 const char* mqtt_server = "3130605c7a334c9ea10c3090a18418b0.s1.eu.hivemq.cloud"; 
@@ -29,7 +30,6 @@ const char* mqtt_topic = "api/sensor-data";
 const char* pump_cmd_topic = "bkhn/thang/pump/control";
 const char* pump_cfg_topic = "bkhn/thang/pump/config";
 const char* backend_hb_topic = "bkhn/thang/backend/heartbeat";
-
 
 // --- CHỨNG CHỈ CA ROOT LETS ENCRYPT (ISRG ROOT X1) CỦA HIVEMQ ---
 const char* CA_CERTIFICATE = 
@@ -65,7 +65,6 @@ const char* CA_CERTIFICATE =
 "emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=\n"
 "-----END CERTIFICATE-----\n";
 
-
 #define SOIL_MOISTURE_PIN 34
 #define RELAY_PIN         26
 #define SD_CS_PIN         5
@@ -87,9 +86,11 @@ unsigned long previousMillis = -900000;
 const unsigned long interval = 900000;   
 
 bool sdCardReady = false;
-bool hasOfflineData = false;
-unsigned long lastSdSyncMillis = 0;
-const unsigned long sdSyncIntervalMs = 5000; // Đồng bộ bù mỗi 5 giây ngay khi Backend online lại
+bool rtcReady = false;
+bool ntpSynced = false;
+volatile bool ntpJustSynced = false;
+unsigned long lastNtpRetryMillis = 0;
+const unsigned long ntpRetryIntervalMs = 60000; // Thử gọi lại NTP mỗi 60 giây nếu chưa đồng bộ được
 unsigned long lastMqttRetryAttempt = 0; // Quản lý thời gian thử lại MQTT phi tuần tự
 bool isPumpOn = false;
 int lastSentSoilRaw = -1;
@@ -106,6 +107,10 @@ unsigned long lastBackendSeenMillis = 0;
 unsigned long mqttConnectedAtMillis = 0;
 bool hasSeenBackendOnce = false;
 const unsigned long backendTimeoutMs = 45000;         // Quá 45s không thấy heartbeat -> coi như máy tính/Backend đã tắt
+
+void onNtpTimeSync(struct timeval *tv) {
+  ntpJustSynced = true;
+}
 
 void connectWiFi() {
   Serial.print("Đang kết nối Wi-Fi lần đầu...");
@@ -154,14 +159,17 @@ bool reconnectMqtt() {
 }
 
 uint32_t getAvailableTimestamp() {
-  if (WiFi.status() == WL_CONNECTED) {
-    time_t ntpTime = time(nullptr);
-    if (ntpTime > 1735689600) { 
-      return (uint32_t)ntpTime; 
+  time_t sysTime = time(nullptr);
+  if (ntpSynced && sysTime > 1735689600) {
+    return (uint32_t)sysTime;
+  }
+  if (rtcReady) {
+    DateTime rtcNow = rtc.now();
+    if (rtcNow.unixtime() > 1735689600) {
+      return rtcNow.unixtime();
     }
   }
-  DateTime rtcNow = rtc.now();
-  return rtcNow.unixtime();
+  return (uint32_t)sysTime;
 }
 
 String buildJsonString(uint32_t epochTime, float t, float h, float lx, int soil) {
@@ -186,7 +194,6 @@ void saveDataToSD(uint32_t epochTime, float t, float h, float lx, int soil) {
     dataFile.printf("%u,%.2f,%.2f,%.2f,%d\n", 
                     epochTime, t, h, lx, soil);
     dataFile.close();
-    hasOfflineData = true;
     Serial.println("[SD] -> Đã lưu gói dữ liệu đệm an toàn vào thẻ nhớ.");
   } else {
     Serial.println("[SD] -> Thất bại! Không mở được file đệm để lưu.");
@@ -197,24 +204,12 @@ void saveDataToSD(uint32_t epochTime, float t, float h, float lx, int soil) {
 void syncOfflineData() {
   if (!sdCardReady) return;
   if (WiFi.status() != WL_CONNECTED || !mqttClient.connected()) return;
-  if (!SD.exists("/offline_data.csv")) {
-    hasOfflineData = false;
-    return;
-  }
-  
-  File dataFile = SD.open("/offline_data.csv", FILE_READ);
-  if (!dataFile) return;
-
-  if (dataFile.size() == 0) {
-    dataFile.close();
-    SD.remove("/offline_data.csv");
-    hasOfflineData = false;
-    return;
-  }
+  if (!SD.exists("/offline_data.csv")) return;
   
   Serial.println("\n[SD] Phát hiện vết dữ liệu offline cũ! Tiến hành đồng bộ bù qua MQTTS...");
+  File dataFile = SD.open("/offline_data.csv", FILE_READ);
+  if (!dataFile) return;
   
-  // Tạo file tạm để chứa các dòng chưa gửi được (nếu tiến trình đồng bộ bị ngắt quãng giữa chừng)
   File tempFile = SD.open("/temp_data.csv", FILE_WRITE);
   if (!tempFile) {
     dataFile.close();
@@ -222,13 +217,11 @@ void syncOfflineData() {
   }
   
   int syncedCount = 0;
-  bool hasRemainingLines = false;
-  const int maxSyncPerCycle = 10; // Giới hạn chỉ gửi tối đa 10 gói tin mỗi lần để tránh sụt nguồn & tràn RAM
+  const int maxSyncPerCycle = 10;
   
   while (dataFile.available()) {
     esp_task_wdt_reset();
     
-    // Đọc dòng bằng scope cục bộ để tự giải phóng String ngay lập tức ra khỏi bộ nhớ Heap
     {
       String line = dataFile.readStringUntil('\n');
       line.trim();
@@ -236,7 +229,7 @@ void syncOfflineData() {
       
       bool currentLineSynced = false;
       
-      if (syncedCount < maxSyncPerCycle && mqttClient.connected()) {
+      if (syncedCount < maxSyncPerCycle) {
         String tokens[8];
         int tokenCount = 0;
         int lastIdx = 0;
@@ -263,16 +256,13 @@ void syncOfflineData() {
           if (mqttClient.publish(mqtt_topic, jsonPayload.c_str())) {
             currentLineSynced = true;
             syncedCount++;
-            mqttClient.loop();
-            delay(500); // Tăng giãn cách lên 500ms để giảm tải dòng tiêu thụ tức thời của module RF, tránh sụt áp
+            delay(500);
           }
         }
       }
       
-      // Nếu dòng này chưa được gửi (do quá giới hạn cycle hoặc lỗi gửi), lưu tạm vào file temp
       if (!currentLineSynced) {
         tempFile.println(line);
-        hasRemainingLines = true;
       }
     }
   }
@@ -280,23 +270,17 @@ void syncOfflineData() {
   dataFile.close();
   tempFile.close();
   
-  // Dọn dẹp file: nếu còn dữ liệu chưa gửi hết thì đổi tên file tạm, ngược lại xóa hẳn để tránh file rỗng
   SD.remove("/offline_data.csv");
-  if (hasRemainingLines) {
+  if (SD.exists("/temp_data.csv")) {
     if (SD.rename("/temp_data.csv", "/offline_data.csv")) {
-      hasOfflineData = true;
-      Serial.println("[SD] -> Còn dữ liệu chưa gửi hết, sẽ đồng bộ tiếp sau 5 giây.");
+      Serial.println("[SD] -> Đã cập nhật file dữ liệu offline thành công.");
     } else {
       Serial.println("[SD] -> Lỗi đổi tên file tạm!");
     }
-  } else {
-    SD.remove("/temp_data.csv");
-    hasOfflineData = false;
-    Serial.println("[SD] -> Đã đồng bộ xong toàn bộ dữ liệu offline và dọn sạch file đệm.");
   }
   
   if (syncedCount > 0) {
-    Serial.printf("[SD] -> Đã đồng bộ thành công %d gói tin cũ trong đợt này.\n", syncedCount);
+    Serial.printf("[SD] -> Đã đồng bộ thành công %d gói tin cũ trong chu kỳ này.\n", syncedCount);
   }
 }
 
@@ -353,11 +337,11 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
     if (!error) {
       String state = doc["state"];
       if (state == "ON") {
-        digitalWrite(RELAY_PIN, HIGH); // Relay Active-HIGH (Bật bơm)
+        digitalWrite(RELAY_PIN, HIGH);
         isPumpOn = true;
         Serial.println("[MQTT] -> Nhận lệnh BẬT BƠM từ Web");
       } else if (state == "OFF") {
-        digitalWrite(RELAY_PIN, LOW); // Relay Active-HIGH (Tắt bơm)
+        digitalWrite(RELAY_PIN, LOW);
         isPumpOn = false;
         Serial.println("[MQTT] -> Nhận lệnh TẮT BƠM từ Web");
       }
@@ -377,7 +361,7 @@ void setup() {
   Serial.printf("-> [NVS] Tải cấu hình đã lưu: isAuto=%d, Min=%.1f%%, Max=%.1f%%\n",
                 isAutoMode, localMoistureMin, localMoistureMax);
 
-  digitalWrite(RELAY_PIN, LOW); // Đảm bảo rơ-le tắt khi khởi động (Active-HIGH)
+  digitalWrite(RELAY_PIN, LOW);
   pinMode(RELAY_PIN, OUTPUT);
 
   WiFi.setAutoReconnect(true); 
@@ -386,14 +370,18 @@ void setup() {
   connectWiFi();
 
   Wire.begin(21, 22);
-  if (!rtc.begin()) {
+  if (rtc.begin()) {
+    rtcReady = true;
+    if (rtc.lostPower()) {
+      Serial.println("RTC bị mất nguồn đệm! Tiến hành nạp lại thời gian biên dịch (UTC)...");
+      rtc.adjust(DateTime(F(__DATE__), F(__TIME__)) - TimeSpan(0, 7, 0, 0));
+    }
+  } else {
+    rtcReady = false;
     Serial.println("Không tìm thấy module RTC!");
   }
-  
-  if (rtc.lostPower()) {
-    Serial.println("RTC bị mất nguồn đệm! Tiến hành nạp lại thời gian biên dịch hệ thống...");
-    rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
-  }
+
+  sntp_set_time_sync_notification_cb(onNtpTimeSync);
   
   if (WiFi.status() == WL_CONNECTED) {
     Serial.println("Phát hiện Wi-Fi! Đang đồng bộ giờ chuẩn Google NTP vào hệ thống lõi TLS...");
@@ -401,15 +389,25 @@ void setup() {
     
     struct tm timeinfo;
     if (getLocalTime(&timeinfo, 5000)) { 
-      Serial.println("-> Đồng bộ giờ nội bộ ESP32 từ NTP thành công! Sẵn sàng bắt tay TLS.");
-    } else {
-      Serial.println("-> Lỗi NTP! Tự động lấy mốc giờ RTC nạp vào lõi mạng dự phòng...");
+      time_t nowEpoch = time(nullptr);
+      if (nowEpoch > 1735689600) {
+        ntpSynced = true;
+        ntpJustSynced = false;
+        if (rtcReady) {
+          rtc.adjust(DateTime((uint32_t)nowEpoch));
+          Serial.printf("-> Đồng bộ NTP thành công & đã cập nhật giờ UTC (%u) vào chip RTC DS3231!\n", (uint32_t)nowEpoch);
+        } else {
+          Serial.println("-> Đồng bộ giờ nội bộ ESP32 từ NTP thành công! Sẵn sàng bắt tay TLS.");
+        }
+      }
+    } else if (rtcReady) {
+      Serial.println("-> Lỗi NTP! Tự động lấy mốc giờ RTC nạp vào lõi mạng dự phòng (sẽ tự đồng bộ lại NTP sau)...");
       struct timeval tv;
       tv.tv_sec = rtc.now().unixtime();
       tv.tv_usec = 0;
       settimeofday(&tv, NULL);
     }
-  } else {
+  } else if (rtcReady) {
     Serial.println("Hệ thống Offline! Nạp mốc giờ RTC vật lý vào hệ thống lõi mạng.");
     struct timeval tv;
     tv.tv_sec = rtc.now().unixtime();
@@ -426,20 +424,6 @@ void setup() {
   if (SD.begin(SD_CS_PIN)) {
     Serial.println("Thành công!");
     sdCardReady = true;
-    if (SD.exists("/offline_data.csv")) {
-      File checkFile = SD.open("/offline_data.csv", FILE_READ);
-      if (checkFile) {
-        bool nonEmpty = (checkFile.size() > 0);
-        checkFile.close();
-        if (nonEmpty) {
-          hasOfflineData = true;
-          Serial.println("[SD] Phát hiện dữ liệu offline chưa đồng bộ từ phiên trước.");
-        } else {
-          SD.remove("/offline_data.csv");
-          hasOfflineData = false;
-        }
-      }
-    }
   } else {
     Serial.println("Thất bại!");
     sdCardReady = false;
@@ -448,7 +432,6 @@ void setup() {
   if (!bme.begin(0x76, &Wire)) Serial.println("Không tìm thấy BME280!");
   if (!lightMeter.begin(BH1750::CONTINUOUS_HIGH_RES_MODE)) Serial.println("Không tìm thấy BH1750!");
 
-  // --- SỬA LỖI ĐỊNH DẠNG WDT CHO ESP32 HARDWARE CORE 3.X.X ---
   esp_task_wdt_config_t wdt_config = {
       .timeout_ms = WDT_TIMEOUT * 1000, 
       .idle_core_mask = 0,             
@@ -460,14 +443,12 @@ void setup() {
 }
 
 void loop() {
-  esp_task_wdt_reset(); // Cho chó ăn
+  esp_task_wdt_reset();
 
-  // Chỉ thử kết nối lại nếu có Wi-Fi và đang mất kết nối MQTT
   if (WiFi.status() == WL_CONNECTED && !mqttClient.connected()) {
     reconnectMqtt();
   }
 
-  // Lọc nhiễu bằng cách lấy trung bình 10 lần đọc
   long sumMoisture = 0;
   for (int i = 0; i < 10; i++) {
     sumMoisture += analogRead(SOIL_MOISTURE_PIN);
@@ -477,23 +458,35 @@ void loop() {
 
   unsigned long currentMillis = millis();
 
+  // Nếu SNTP vừa đồng bộ xong (lúc mới có Wi-Fi lại hoặc tự đồng bộ định kỳ) -> ghi ngược giờ UTC chuẩn vào chip RTC DS3231
+  if (ntpJustSynced) {
+    ntpJustSynced = false;
+    time_t nowEpoch = time(nullptr);
+    if (nowEpoch > 1735689600) {
+      ntpSynced = true;
+      if (rtcReady) {
+        rtc.adjust(DateTime((uint32_t)nowEpoch));
+        Serial.printf("-> [NTP->RTC] Đã tự động đồng bộ giờ UTC chuẩn (%u) vào chip RTC DS3231!\n", (uint32_t)nowEpoch);
+      }
+    }
+  }
+
+  // Nếu lúc khởi động bị mất Wi-Fi/lỗi NTP -> tự động gọi lại NTP khi có Wi-Fi mà không cần bấm Reset
+  if (!ntpSynced && WiFi.status() == WL_CONNECTED &&
+      (lastNtpRetryMillis == 0 || currentMillis - lastNtpRetryMillis >= ntpRetryIntervalMs)) {
+    lastNtpRetryMillis = currentMillis;
+    Serial.println("-> [NTP] Đã có Wi-Fi, đang tự động đồng bộ lại giờ chuẩn Google NTP...");
+    configTime(25200, 0, "time.google.com", "pool.ntp.org");
+  }
+
   // Xác định Backend trên máy tính còn đang chạy hay đã tắt
   bool backendOnline = false;
   if (mqttClient.connected()) {
     if (hasSeenBackendOnce) {
       backendOnline = (currentMillis - lastBackendSeenMillis <= backendTimeoutMs);
     } else {
-      // Đợi tối đa 20 giây sau khi kết nối MQTT để nhận heartbeat đầu tiên từ Backend
       backendOnline = (currentMillis - mqttConnectedAtMillis < 20000);
     }
-  }
-
-  // Tự động đồng bộ ngay dữ liệu offline từ thẻ SD khi xác nhận Backend đã online trở lại (không phải đợi chu kỳ 15 phút)
-  if (sdCardReady && hasOfflineData && WiFi.status() == WL_CONNECTED &&
-      mqttClient.connected() && hasSeenBackendOnce && backendOnline &&
-      (lastSdSyncMillis == 0 || currentMillis - lastSdSyncMillis >= sdSyncIntervalMs)) {
-    lastSdSyncMillis = currentMillis;
-    syncOfflineData();
   }
 
   // Khi mất Wi-Fi/MQTT HOẶC máy tính (Backend) đã tắt -> ESP32 tự đo & điều khiển bơm tại chỗ nếu đang ở chế độ Auto
@@ -538,12 +531,8 @@ void loop() {
 
     String currentPayload = buildJsonString(activeTimestamp, temp, hum, lux, soilMoistureRaw);
 
-    // Chỉ publish lên Cloud khi Backend đang online; nếu Backend tắt thì lưu thẻ SD để tự đồng bộ lại khi mở máy
     if (WiFi.status() == WL_CONNECTED && mqttClient.connected() && backendOnline) {
-      if (hasOfflineData && hasSeenBackendOnce) {
-        lastSdSyncMillis = currentMillis;
-        syncOfflineData();
-      } 
+      syncOfflineData(); 
       
       Serial.printf("-> Backend Online: Publish Real-time. Timestamp: %u | Soil ADC: %d\n", activeTimestamp, soilMoistureRaw);
       if (mqttClient.publish(mqtt_topic, currentPayload.c_str())) {
@@ -559,7 +548,6 @@ void loop() {
     }
   } 
 
-  // Chỉ chạy loop xử lý nhận tin nhắn nếu MQTT thực sự đã được kết nối
   if (mqttClient.connected()) {
     mqttClient.loop(); 
   }
