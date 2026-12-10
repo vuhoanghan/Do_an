@@ -111,10 +111,14 @@ export default function DashboardPage() {
           });
         }
 
-        // Sort chronologically by numerical timestamp
-        mappedTrends.sort((a, b) => a.timestamp - b.timestamp);
+        // Keep only the rolling last 7 days (+ future predictions) on the chart
+        const sevenDaysAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
+        const recentTrends = mappedTrends.filter(t => t.timestamp >= sevenDaysAgo);
 
-        setHistoricalTrends(mappedTrends);
+        // Sort chronologically by numerical timestamp
+        recentTrends.sort((a, b) => a.timestamp - b.timestamp);
+
+        setHistoricalTrends(recentTrends);
       } catch (error) {
         console.error('Error fetching dashboard data:', error);
       } finally {

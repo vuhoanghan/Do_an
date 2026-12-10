@@ -1,4 +1,4 @@
-import { Controller, Post, Body, Get, Logger } from '@nestjs/common';
+import { Controller, Post, Body, Get, Query, Logger } from '@nestjs/common';
 import { MessagePattern, Payload } from '@nestjs/microservices';
 import { SensorService, CreateSensorDataDto } from './sensor.service';
 
@@ -28,7 +28,7 @@ export class SensorController {
   }
 
   @Get('history')
-  async getHistory() {
-    return this.sensorService.getRecentHistory('336'); // 14 days of history
+  async getHistory(@Query('hours') hours?: string) {
+    return this.sensorService.getRecentHistory(hours || '168'); // 7 days (168 hours) of history
   }
 }
